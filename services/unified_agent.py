@@ -9,9 +9,10 @@ from services.agent_usage import DAILY_LIMIT, usage_store, is_exempt
 from nonebot.adapters.onebot.v11 import Message,MessageSegment,PrivateMessageEvent
 from services.ygo_rag_agent_api import query_ygo_rag_agent,map_agent_error
 from services.ygo_rag_agent_messages import build_rag_agent_message_texts
-from services.onebot_forward import make_forward_node,send_group_forward_nodes
+from services.onebot_forward import make_forward_node, send_forward_nodes, send_group_forward_nodes
 from services.ygo_rag_messages import chunk_text
-from services.card_translation import CardImageError, card_images, translate_card_image
+from services.history_images import resolve_history_images, remember_private, private_images
+from services.card_translation import CardImageError, card_images, translate_card_image, load_chat_image
 from services.mention_state import MentionState
 from services.persona_reply_segments import split_persona_reply
 from services.mention_chat_client import resolve_route,request_casual,clear_sessions,style_context,mention_memes,private_memes
@@ -22,8 +23,9 @@ CLEAR_COMMANDS = {"清空对话","重置对话","忘记上下文"}
 
 
 MEME_REQUEST = re.compile(
-    r"(?:请\s*)?(?:给我\s*)?(?:(?:发|来)(?:给我)?\s*(?:一?[个张]|个)?\s*(?P<kind>[\w]{1,16}?的)?\s*表情包"
-    r"|表情包(?:\s+(?P<category>[\w]{1,16}))?)(?:吧|看看)?[。！!]*"
+    r"(?:请\s*)?(?:(?:能不能|可以|能|帮我|顺便|再)\s*)?(?:给我\s*)?"
+    r"(?:(?:发|来|整|丢|甩)(?:给我)?\s*(?:一?[个张])?\s*(?P<kind>[\w]{1,16}?的)?\s*表情(?:包|图)?"
+    r"|表情包(?:\s+(?P<category>[\w]{1,16}))?)(?:吧|看看|看看吧|吗|嘛)?[。！!？?]*"
 )
 MEME_ALIASES = {
     "开心": "happy", "高兴": "happy", "难过": "sad", "伤心": "sad",
@@ -53,6 +55,7 @@ async def _send_requested_meme(bot, event, match):
             image = await asyncio.to_thread(library.reserve, target, name)
             if image:
                 result = await bot.send(event, MessageSegment.image(image.image))
+                logger.info("Requested meme sent category={}", name)
                 await record_casual_context(bot, event, "[机器人发送了表情，未读取图片内容]", result)
                 return
     except Exception as exc:
@@ -82,7 +85,7 @@ async def _record_text(bot,event,text,route):
     await asyncio.to_thread(route_state.record,session_key(bot,event),route,text)
 
 
-async def _casual_reply(bot,event,key,question):
+async def _casual_reply(bot,event,key,question,image_data=None):
     group=getattr(event,"group_id",None)
     profile,expressions = await asyncio.to_thread(style_context,group,question) if group is not None else ("",[])
     library=mention_memes if group is not None else private_memes
@@ -92,17 +95,20 @@ async def _casual_reply(bot,event,key,question):
     except Exception:
         categories = []
     conversation,current_message_id=await conversation_context(bot,event)
-    reply = await request_casual(group,key,question,profile,expressions,categories,conversation,current_message_id)
+    history = await resolve_history_images(bot,event,conversation,current_message_id,private_key=key if group is None else None,current_image=bool(image_data))
+    reply = await request_casual(group,key,question,profile,expressions,categories,conversation,current_message_id,**({"image_data":image_data} if image_data else {}),**({"history_images":history} if history else {}))
     if reply is None:
         raise ValueError("Unexpected persona escalation")
     image = None
     if reply.meme_category:
         try:
             image = await asyncio.to_thread(library.reserve,target,reply.meme_category)
-        except Exception:
-            pass
+            if image is None:
+                logger.warning("Mention meme selection empty category={}", reply.meme_category)
+        except Exception as exc:
+            logger.warning("Mention meme selection failed category={} error={}", reply.meme_category, type(exc).__name__)
     text = str(reply) or ("" if image else "嗯。")
-    parts = split_persona_reply(text) or [""]
+    parts = [part.strip() for part in split_persona_reply(text)] or [""]
     # Only serialize persona delivery; model generation and specialists stay independent.
     async with route_state.locked(f"persona-delivery:{bot.self_id}:group:{group}" if group is not None else f"persona-delivery:{key}"):
         for index,part in enumerate(parts):
@@ -112,6 +118,8 @@ async def _casual_reply(bot,event,key,question):
             if image and index==len(parts)-1:
                 message += MessageSegment.image(image.image)
             result=await bot.send(event,message)
+            if image and index==len(parts)-1:
+                logger.info("Mention meme sent category={} message_id={}", reply.meme_category, result.get("message_id") if isinstance(result,dict) else None)
             await record_casual_context(bot,event,part or "[机器人发送了表情，未读取图片内容]",result)
             await asyncio.to_thread(route_state.record,key,"casual",part)
         await _send_persona_sources(bot,event,getattr(reply,"sources",()))
@@ -125,21 +133,92 @@ async def _send_persona_sources(bot,event,sources):
     nodes += [make_forward_node(int(bot.self_id),"神人",Message(MessageSegment.text(
         f"来源 {index}\n{item['url']}"))) for index,item in enumerate(sources,1)]
     try:
-        if isinstance(event,PrivateMessageEvent):
-            await bot.call_api("send_private_forward_msg",user_id=event.user_id,messages=nodes)
-        else:
-            await bot.call_api("send_group_forward_msg",group_id=event.group_id,messages=nodes)
+        await send_forward_nodes(bot, event, nodes)
     except Exception as exc:
         # Do not turn a failed source card into a series of ordinary link messages.
         logger.warning("Persona source record unavailable ({})",type(exc).__name__)
 
 
+async def _reserve_usage(event, exempt):
+    try:
+        ticket = await asyncio.to_thread(usage_store.reserve, event.user_id, exempt=exempt)
+    except (sqlite3.Error, OSError):
+        logger.exception("Agent quota reservation failed")
+        return None, "用量记录暂时不可用，请稍后再试。"
+    if ticket is None:
+        return None, (f"今天的 @神人 额度已用完（{DAILY_LIMIT}/{DAILY_LIMIT} 次）。"
+                      "北京时间明天 00:00 恢复；发送 @神人 用量 可查看记录。")
+    return ticket, None
+
+
+async def _refund_usage(ticket):
+    try:
+        await asyncio.to_thread(usage_store.refund, ticket)
+    except (sqlite3.Error, OSError):
+        logger.exception("Agent quota refund failed")
+
+
+async def _translate_card_images(bot, event, images, exempt):
+    key = session_key(bot, event)
+    total = len(images)
+    results = []
+    for number, image in enumerate(images, 1):
+        ticket, quota_error = await _reserve_usage(event, exempt)
+        if ticket is None:
+            if not results:
+                await bot.send(event, quota_error)
+                return
+            position = f"第 {number}/{total} 张" if number == total else f"第 {number}–{total} 张"
+            results.append((Message(MessageSegment.text(f"{position} 未翻译：{quota_error}")), False))
+            break
+
+        label = f"第 {number}/{total} 张\n" if total > 1 else ""
+        try:
+            translation = await translate_card_image(bot, image)
+        except Exception as exc:
+            await _refund_usage(ticket)
+            error = str(exc) if isinstance(exc, CardImageError) else map_agent_error(exc)
+            if total == 1:
+                await bot.send(event, error)
+                return
+            results.append((Message(MessageSegment.text(label + error)), False))
+            continue
+
+        if total == 1:
+            for index, text in enumerate(chunk_text(translation.translation)):
+                message = Message()
+                if index == 0:
+                    message += MessageSegment.image(translation.original_image)
+                message += MessageSegment.text(text)
+                await bot.send(event, message)
+                await asyncio.to_thread(route_state.record, key, "professional", text)
+            return
+
+        message = Message(MessageSegment.image(translation.original_image))
+        message += MessageSegment.text(label + translation.translation)
+        results.append((message, True))
+
+    nodes = [make_forward_node(int(bot.self_id), "神人", message) for message, _ in results]
+    try:
+        await send_forward_nodes(bot, event, nodes)
+    except Exception as exc:
+        logger.warning("Batch translation forward unavailable ({})", type(exc).__name__)
+        texts = [message.extract_plain_text() for message, _ in results]
+        fallback = "QQ 合并转发失败，以下是本批译文。\n\n" + "\n\n".join(texts)
+        await bot.send(event, MessageSegment.text(fallback))
+    for message, translated in results:
+        if translated:
+            await asyncio.to_thread(route_state.record, key, "professional", message.extract_plain_text())
+
+
 async def _handle_question(bot,event,question):
     question = question.strip()
     images = card_images(event)
-    if len(images) > 1:
-        await bot.send(event,"请每次发送一张卡图，我会返回中文卡名和效果。")
+    card_translation = bool(images) and (not question or bool(re.match(r"^/?(?:批量翻译|翻译|卡图翻译|translate\b)", question, re.I)))
+    if len(images) > 1 and not card_translation:
+        await bot.send(event, "聊天看图每次支持一张。批量翻译请发送「翻译」并附上多张卡图。")
         return
+    if images and getattr(event,"group_id",None) is None:remember_private(session_key(bot,event),event)
     exempt = is_exempt(event.user_id)
     if question in {"用量", "剩余次数", "用量统计"}:
         try:
@@ -168,6 +247,7 @@ async def _handle_question(bot,event,question):
         return
     if question in CLEAR_COMMANDS and not images:
         try:
+            private_images.pop(session_key(bot,event),None)
             await clear_sessions(session_key(bot,event))
             await asyncio.to_thread(route_state.clear,session_key(bot,event))
             await bot.send(event,"已清空你的闲聊和专业问答上下文。")
@@ -178,45 +258,32 @@ async def _handle_question(bot,event,question):
     if meme_request:
         await _send_requested_meme(bot, event, meme_request)
         return
-    ticket = None
-    try:
-        if images or question not in CLEAR_COMMANDS:
-            ticket = await asyncio.to_thread(usage_store.reserve,event.user_id,exempt=exempt)
-            if ticket is None:
-                await bot.send(event,f"今天的 @神人 额度已用完（{DAILY_LIMIT}/{DAILY_LIMIT} 次）。北京时间明天 00:00 恢复；发送 @神人 用量 可查看记录。")
-                return
-    except (sqlite3.Error, OSError):
-        logger.exception("Agent quota reservation failed")
-        await bot.send(event,"用量记录暂时不可用，请稍后再试。")
+    if card_translation:
+        await _translate_card_images(bot, event, images, exempt)
+        return
+    ticket, quota_error = await _reserve_usage(event, exempt)
+    if ticket is None:
+        await bot.send(event, quota_error)
         return
     try:
+        key = session_key(bot, event)
         if images:
-            translation = await translate_card_image(bot, images[0])
-        else:
-            key = session_key(bot,event)
-            quote = quoted_reply(bot,event)
-            previous,quoted_kind = await asyncio.to_thread(route_state.metadata,key,quote)
-            route = await resolve_route(question,previous,quoted_kind)
-            if route=="casual" and await _casual_reply(bot,event,key,question):
-                return
-            # Original request and verified professional quote only; no persona fields/history.
-            response=await query_ygo_rag_agent(question,session_id=key+":professional",quoted_reply=quote if quoted_kind=="professional" else "")
+            image_data = await load_chat_image(bot, images[0])
+            await _casual_reply(bot, event, key, question, image_data)
+            return
+        quote = quoted_reply(bot, event)
+        previous, quoted_kind = await asyncio.to_thread(route_state.metadata, key, quote)
+        route = await resolve_route(question, previous, quoted_kind)
+        if route == "casual" and await _casual_reply(bot, event, key, question):
+            return
+        # Original request and verified professional quote only; no persona fields/history.
+        response = await query_ygo_rag_agent(
+            question, session_id=key+":professional",
+            quoted_reply=quote if quoted_kind=="professional" else "",
+        )
     except Exception as exc:
-        if ticket is not None:
-            try:
-                await asyncio.to_thread(usage_store.refund,ticket)
-            except (sqlite3.Error, OSError):
-                logger.exception("Agent quota refund failed")
-        await bot.send(event,str(exc) if isinstance(exc,CardImageError) else map_agent_error(exc))
-        return
-    if images:
-        for index, text in enumerate(chunk_text(translation.translation)):
-            message = Message()
-            if index == 0:
-                message += MessageSegment.image(translation.original_image)
-            message += MessageSegment.text(text)
-            await bot.send(event, message)
-            await asyncio.to_thread(route_state.record,session_key(bot,event),"professional",text)
+        await _refund_usage(ticket)
+        await bot.send(event, str(exc) if isinstance(exc, CardImageError) else map_agent_error(exc))
         return
     if not response.tool_blocks:
         for text in chunk_text(response.answer):

@@ -141,7 +141,7 @@ def test_translation_command_with_image_uses_vision(monkeypatch):
     assert vision.await_count == 1
 
 
-def test_unreadable_card_refunds_and_multiple_images_are_free(monkeypatch):
+def test_unreadable_cards_refund_each_attempt_and_forward_batch_errors(monkeypatch):
     from nonebot.adapters.onebot.v11 import MessageSegment
     vision = AsyncMock(side_effect=unified.CardImageError("请重新发送清晰卡图。"))
     monkeypatch.setattr(unified, "translate_card_image", vision)
@@ -153,8 +153,14 @@ def test_unreadable_card_refunds_and_multiple_images_are_free(monkeypatch):
     assert "清晰卡图" in str(bot.sent[-1])
     event.message += MessageSegment.image("https://example.com/second.jpg")
     asyncio.run(unified.handle_question(bot, event, ""))
-    assert vision.await_count == 1
-    assert "每次发送一张" in str(bot.sent[-1])
+    assert vision.await_count == 3
+    assert unified.usage_store.personal(111)[1:] == (0, 3)
+    api, payload = bot.forward_calls[-1]
+    assert api == "send_group_forward_msg"
+    assert len(payload["messages"]) == 2
+    for index, node in enumerate(payload["messages"], 1):
+        text = node["data"]["content"].extract_plain_text()
+        assert f"第 {index}/2 张" in text and "清晰卡图" in text
 
 
 def test_card_image_obeys_daily_limit(monkeypatch):

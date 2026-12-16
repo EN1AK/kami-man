@@ -48,7 +48,7 @@ class AccountPool:
             if previous is None or now >= retry:
                 self.checks[credential] = asyncio.create_task(self.check(credential))
 
-    async def get_for(self, players, ended, priority=None):
+    async def get_for(self, players, ended, priority=None, on_wait=None):
         task = asyncio.current_task()
         if task in self.leases:
             credential, username = self.leases[task]
@@ -61,14 +61,24 @@ class AccountPool:
         try:
             while not ended.is_set():
                 self.start_checks()
+                blockers = set()
                 for credential in self.credentials:
                     if len(self.busy) >= self.capacity:
+                        blockers.add("并发观战名额已满")
                         break
                     check = self.checks.get(credential)
                     if check is None or not check.done() or check.cancelled():
+                        blockers.add("凭据检查中")
                         continue
                     identity = check.result()
-                    if identity is None or identity[0] in self.busy:
+                    if identity is None:
+                        blockers.add("凭据暂不可用")
+                        continue
+                    if identity[0] in self.busy:
+                        blockers.add("观战账号已占用")
+                        continue
+                    if identity[0] in players:
+                        blockers.add("账号正在参赛")
                         continue
                     username = identity[0]
                     candidates = [(waiting[2](), waiting[3], owner)
@@ -76,11 +86,14 @@ class AccountPool:
                                   if not owner.done() and not waiting[1].is_set()
                                   and username not in waiting[0]]
                     if not candidates or min(candidates, key=lambda item: item[:2])[2] is not task:
+                        blockers.add("优先队列等待")
                         continue
                     # Selection and username reservation are atomic within the event loop.
                     self.busy[username] = task
                     self.leases[task] = (credential, username)
                     return identity
+                if on_wait is not None:
+                    on_wait(" + ".join(sorted(blockers)) or "无已配置账号")
                 if (not self.busy and self.checks and
                     all(c.done() and not c.cancelled() and c.result() is None
                         for c in self.checks.values())):

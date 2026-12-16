@@ -1,5 +1,7 @@
 """Bounded background room discovery, top-rank admission and replay collection."""
 import asyncio
+import json
+from collections import Counter
 from contextlib import asynccontextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass,field
@@ -56,6 +58,11 @@ class RoomState:
     ended: asyncio.Event = field(default_factory=asyncio.Event)
     task: asyncio.Task|None = None
     match_id: str|None = None
+    wait_reason: str = "尚未进入观战调度"
+
+    def waiting(self, reason):
+        self.wait_reason = reason
+
     connected: bool = False
     eligible: tuple[str, ...] = ()
     ranks: dict = field(default_factory=dict)
@@ -250,17 +257,20 @@ class Collector:
         while not state.ended.is_set():
             if not await self.capacity_available():
                 self.error("MyCard 归档达到容量上限，录像采集暂停")
+                state.waiting("归档配额已满")
                 if await pause_or_end(state.ended,60):return None
                 continue
             if shutil.disk_usage(self.store.root).free<256*1024*1024:
+                state.waiting("磁盘可用空间低于256MiB")
                 self.error("可用磁盘空间不足，录像采集暂停")
                 if await pause_or_end(state.ended,60):return None
                 continue
             try:
                 if isinstance(self.credentials,AccountPool):
-                    return await self.credentials.get_for(state.players,state.ended,lambda:self.queue_priority(state))
+                    return await self.credentials.get_for(state.players,state.ended,lambda:self.queue_priority(state),state.waiting)
                 return await self.credentials.get()
             except CredentialsUnavailable as exc:
+                state.waiting("凭据暂不可用")
                 self.error(str(exc))
                 if await pause_or_end(state.ended,30):return None
         return None
@@ -290,7 +300,7 @@ class Collector:
                 await asyncio.to_thread(self.store.finish,match_id,False,"unavailable");return
             identity=await self.identity(state)
             if identity is None:
-                await asyncio.to_thread(self.store.issue,match_id,"对局结束前没有可用的观战凭据或存储空间")
+                await asyncio.to_thread(self.store.issue,match_id,"入场等待："+state.wait_reason)
                 await asyncio.to_thread(self.store.finish,match_id,False);return
             if identity[0] in state.players:
                 await asyncio.to_thread(self.store.issue,match_id,"观战账号正在参赛，已跳过")
@@ -300,7 +310,12 @@ class Collector:
                 if admitted:
                     for attempt in range(5):
                         identity=await self.identity(state)
-                        if identity is None or not await self.admit(state.ended):break
+                        if identity is None:
+                            await asyncio.to_thread(self.store.issue,match_id,"入场等待："+state.wait_reason)
+                            break
+                        if not await self.admit(state.ended):
+                            await asyncio.to_thread(self.store.issue,match_id,"入场等待：入场限速或冷却")
+                            break
                         if identity[0] in state.players:
                             await asyncio.to_thread(self.store.finish,match_id,False,"skipped");return
                         async def save(raw):
@@ -338,7 +353,25 @@ class Collector:
             state.connected=False
             if state.ended.is_set() or self.closed:self.rooms.pop(state.room["id"],None)
 
+    def missed_last_day(self):
+        counts = Counter()
+        with self.store.connect() as db:
+            rows = db.execute("""SELECT issues FROM matches m WHERE finished>=?
+                AND NOT EXISTS (SELECT 1 FROM replays r WHERE r.match_id=m.id)""",
+                (time.time()-86400,))
+            for (issues,) in rows:
+                notes = json.loads(issues)
+                reason = next((n for n in reversed(notes) if n.startswith("入场等待：")), None)
+                if reason is None:
+                    reason = next((n for n in reversed(notes) if not n.startswith("未确认正常结束信号")), "原因未记录")
+                if reason == "对局结束前没有可用的观战凭据或存储空间":
+                    reason = "旧记录：凭据或存储未区分"
+                counts[reason.removeprefix("入场等待：")] += 1
+        return "近24小时漏录 " + str(sum(counts.values())) + " 场" + "".join(
+            f"\n  {reason}：{n}" for reason, n in counts.most_common())
+
     async def status(self):
+        missed = await asyncio.to_thread(self.missed_last_day)
         stats=await asyncio.to_thread(self.store.stats)
         used=await asyncio.to_thread(self.store.usage_bytes)
         limit=self.store.limit_bytes
@@ -351,7 +384,7 @@ class Collector:
                 f"指定采集名单 {len(self.tracked)} 人（不受排名限制）\n调度：指定优先；双方未收录、Side 不足及超过 48 小时未更新加权，前100权重翻倍；进行中不抢占\n观战凭据：{pending}\n已跟踪房间 {len(self.rooms)}；前排待采集 {eligible}；正在观战 {sum(s.connected for s in self.rooms.values())}/{self.capture_slots}（配置账号 {1+len(self.config.extra_credentials)} 个，每账号单房间）\n"
                 f"正常结束 {stats.get('complete',0)}；部分录像 {stats.get('partial',0)}；未收到录像 {stats.get('unavailable',0)}\n"
                 f"官方胜负已核实 {result_matched} 场（已尝试 {result_checked} 场）\n"
-                f"已保存录像 {stats['replays']}；卡组玩家 {stats['players']}；home 已转存 {offloaded} 场\n{quota}\n入场冷却 {max(0,int(self.cooldown_until-time.monotonic()))} 秒\n最近状态：{self.last_error or '无异常'}")
+                f"已保存录像 {stats['replays']}；卡组玩家 {stats['players']}；home 已转存 {offloaded} 场\n{quota}\n入场冷却 {max(0,int(self.cooldown_until-time.monotonic()))} 秒\n{missed}\n最近状态：{self.last_error or '无异常'}")
 
     async def close(self):
         self.closed=True

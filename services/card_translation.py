@@ -1,5 +1,6 @@
 """Translate a QQ card image through the RAG service's vision endpoint."""
 import base64
+import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit, urlunsplit
 
@@ -23,6 +24,21 @@ MAX_IMAGE_BYTES = 10 * 1024 * 1024
 QQ_IMAGE_DOMAINS = ("qq.com", "qq.com.cn", "qpic.cn", "gtimg.cn", "qlogo.cn")
 
 
+def original_qq_image_url(url: str) -> str:
+    parts = urlsplit(url)
+    host = (parts.hostname or "").lower()
+    if host not in {"gchat.qpic.cn", "multimedia.nt.qq.com.cn", "multimedia.nt.qq.com"}:
+        return url
+    if parts.path == "/download":
+        # Keep signed query values byte-for-byte, changing only the image size.
+        query = re.sub(r"(^|&)spec=[^&]*", r"\g<1>spec=0", parts.query)
+        return parts._replace(query=query).geturl()
+    if parts.path.startswith(("/gchatpic_new/", "/offpic_new/")):
+        path = re.sub(r"/\d+$", "/0", parts.path)
+        return parts._replace(path=path).geturl()
+    return url
+
+
 async def download_qq_image(url: str) -> str:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
@@ -30,6 +46,11 @@ async def download_qq_image(url: str) -> str:
             or parts.port not in {None, 80, 443}
             or not any(host == domain or host.endswith("." + domain) for domain in QQ_IMAGE_DOMAINS)):
         raise CardImageError("无法读取此卡图链接，请直接上传卡图到群聊。")
+    return await download_image_data(original_qq_image_url(url))
+
+
+async def download_image_data(url: str) -> str:
+    """Download a URL already checked by the calling image source."""
     try:
         async with httpx.AsyncClient(timeout=30, follow_redirects=False) as client:
             async with client.stream("GET", url) as response:
@@ -60,7 +81,7 @@ def card_images(event):
     return [seg for seg in event.message if seg.type == "image"]
 
 
-async def translate_card_image(bot, image):
+async def load_chat_image(bot, image):
     url = image.data.get("url")
     if not url:
         file = image.data.get("file", "")
@@ -72,15 +93,24 @@ async def translate_card_image(bot, image):
     if not isinstance(url, str) or not url.startswith(("https://", "http://")):
         raise CardImageError("无法获取卡图，请重新发送原图后再试。")
 
-    image_data = await download_qq_image(url)
+    return await download_qq_image(url)
 
+
+async def translate_card_image(bot, image):
+    return await translate_image_data(await load_chat_image(bot, image))
+
+
+async def translate_image_data(image_data: str, *, game: str | None = None) -> CardImageTranslation:
     settings = YgoRagAgentSettings.from_env()
     parts = urlsplit(settings.api_url)
     # Derive the endpoint from the same service, including any proxy prefix.
     path = parts.path.rsplit("/", 1)[0] + "/card-translate"
     endpoint = urlunsplit((parts.scheme, parts.netloc, path, "", ""))
     async with httpx.AsyncClient(timeout=settings.timeout_seconds) as client:
-        response = await client.post(endpoint, json={"images": [image_data]})
+        payload = {"images": [image_data]}
+        if game is not None:
+            payload["game"] = game
+        response = await client.post(endpoint, json=payload)
         if response.status_code == 422:
             raise CardImageError("无法完整识别卡名或效果，请发送清晰、完整的单张卡图。")
         response.raise_for_status()

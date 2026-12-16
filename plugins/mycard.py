@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import calendar
 import html
@@ -8,7 +9,7 @@ from io import BytesIO
 import matplotlib.pyplot as plt
 import pytz
 from matplotlib.ticker import MaxNLocator
-from nonebot import get_bot, on_command, on_regex, on_message
+from nonebot import logger, get_bot, on_command, on_regex, on_message
 from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, MessageEvent, MessageSegment
 from nonebot.rule import Rule
 from nonebot.params import CommandArg, EventMessage
@@ -333,42 +334,58 @@ async def check_mycard_subscribe():
         return
 
     cache = get_last_match_cache()
-    changed = False
 
     try:
         bot = get_bot()
     except Exception:
         return
 
-    for username, targets in list(subs.items()):
-        latest = await fetch_latest_record(username)
-        if not latest:
-            continue
+    # Leave time for delivery before the next one-minute tick.
+    limit = asyncio.Semaphore(3)
 
+    async def lookup(username):
+        async with limit:
+            try:
+                return await asyncio.wait_for(fetch_latest_record(username), timeout=15)
+            except (asyncio.TimeoutError, ValueError, TypeError, KeyError, IndexError) as exc:
+                logger.warning("MyCard subscription lookup failed ({})", type(exc).__name__)
+                return None
+
+    records = await asyncio.gather(*(lookup(name) for name in subs))
+    for username, latest in zip(subs, records):
+        if not isinstance(latest, dict) or not latest:
+            continue
         latest_key = get_match_key(latest)
         old_key = cache.get(username)
-
-        if old_key is None:
-            cache[username] = latest_key
-            changed = True
+        if latest_key == old_key or get_last_match_cache().get(username) != old_key:
             continue
 
-        if latest_key == old_key:
-            continue
-
-        cache[username] = latest_key
-        changed = True
-
-        msg = format_record(latest, username)
-
-        for usertype, target_id in targets:
+        if old_key is not None:
             try:
-                if usertype == "group":
-                    await bot.call_api("send_group_msg", group_id=int(target_id), message=msg)
-                elif usertype == "private":
-                    await bot.call_api("send_private_msg", user_id=int(target_id), message=msg)
-            except Exception:
+                msg = MessageSegment.text(format_record(latest, username))
+            except (KeyError, TypeError, ValueError):
+                logger.warning("MyCard subscription received an invalid match")
                 continue
 
-    if changed:
-        save_last_match_cache(cache)
+            delivered = False
+            for usertype, target_id in subs[username]:
+                if [usertype, target_id] not in get_subscribe_list().get(username, []):
+                    continue
+                try:
+                    if usertype == "group":
+                        await bot.call_api("send_group_msg", group_id=int(target_id), message=msg)
+                    elif usertype == "private":
+                        await bot.call_api("send_private_msg", user_id=int(target_id), message=msg)
+                    else:
+                        continue
+                    delivered = True
+                except Exception as exc:
+                    logger.warning("MyCard subscription delivery failed ({})", type(exc).__name__)
+            if not delivered:
+                continue
+
+        # A subscription command may have updated the file while awaiting I/O.
+        current = get_last_match_cache()
+        if current.get(username) == old_key and username in get_subscribe_list():
+            current[username] = latest_key
+            save_last_match_cache(current)

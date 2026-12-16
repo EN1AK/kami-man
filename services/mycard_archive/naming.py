@@ -192,7 +192,11 @@ def deck_name(deck, path):
     # Explicit custom-only configurations retain the existing manual-rule contract.
     if not data.get("use_defaults", True):
         return recognize(deck, custom)["name"]
-    result = recognize_fields(deck)
+    try:
+        result = recognize_fields(deck)
+    except (OSError, sqlite3.Error):
+        # The shared card database may be absent during setup or replacement.
+        return recognize(deck, custom)["name"]
     from .semantic_names import jounouchi_core
     core = jounouchi_core(deck)
     if core:

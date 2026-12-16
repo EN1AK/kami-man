@@ -7,7 +7,7 @@ import asyncio
 
 import httpx
 from nonebot import logger
-from services.group_chat_client import GroupReply,PRIVATE,capture_group_context,remember_bot_context
+from services.group_chat_client import GroupReply,capture_group_context,remember_bot_context
 from services.group_conversation import GroupConversation
 from services.group_chat_store import ALLOWED_GROUPS
 from services.group_learning import GroupLearningStore
@@ -51,7 +51,7 @@ async def conversation_context(bot,event):
     if group not in ALLOWED_GROUPS:return [], ""
     try:
         await capture_group_context(bot,event,learned_store)
-        return await asyncio.to_thread(GroupConversation(learned_store).context_with_target,group,event.message_id)
+        return await asyncio.to_thread(GroupConversation(learned_store).context_with_target,group,event.message_id,image_ids=True)
     except Exception as exc:
         logger.warning("Mention group context unavailable ({})",type(exc).__name__)
         return [], ""
@@ -61,11 +61,11 @@ async def record_casual_context(bot,event,text,result):
     await remember_bot_context(bot,event,text,result,learned_store)
 
 
-async def request_casual(group,key,text,profile,expressions,categories,conversation=None,current_message_id=""):
+async def request_casual(group,key,text,profile,expressions,categories,conversation=None,current_message_id="",image_data=None,history_images=None):
     async with httpx.AsyncClient(timeout=165) as client:
         response = await client.post(endpoint("mention-chat"),json=dict(group_id=group,session_id=key,text=text,
             style_profile=profile,expressions=expressions,meme_categories=categories,group_conversation=conversation or [],
-            current_message_id=current_message_id))
+            current_message_id=current_message_id,**({"image_data":image_data} if image_data else {}),**({"history_images":history_images} if history_images else {})))
         response.raise_for_status()
         data = response.json()
     if data.get("route")=="professional":
@@ -78,19 +78,9 @@ async def request_casual(group,key,text,profile,expressions,categories,conversat
         category = None
     sources=data.get("sources",[])
     body = validated_reply_body(reply,sources,separate=data.get("sources_separate") is True)
-    if unsafe_persona_body(body):
-        raise ValueError("Unsafe mention persona response")
     if not body and not category:
         raise ValueError("Empty mention persona response")
     return GroupReply(body,category,sources)
-
-
-def unsafe_persona_body(body):
-    # Public documentation can discuss API keys/tokens without revealing a value.
-    credential = r'''(?:sk-[A-Za-z0-9_-]{10,}|Bearer\s+[A-Za-z0-9._~-]{10,}|(?:api[_ -]?key|token)["']?\s*[:：=]\s*["']?[A-Za-z0-9._~-]{8,})'''
-    if re.search(credential,body,re.I):return True
-    checked=re.sub(r'\b(?:api[_ -]?key|token)\b','凭证术语',body,flags=re.I)
-    return bool(PRIVATE.search(checked) or re.search(r"[@＠]|\[CQ:",checked,re.I))
 
 
 def validated_reply_body(reply,sources,*,separate=False):

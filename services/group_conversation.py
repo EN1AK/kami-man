@@ -1,7 +1,7 @@
 """Short-lived public group dialogue; never fed into expression/style learning."""
 from contextlib import closing
+from datetime import datetime, timedelta, timezone
 import hashlib
-import re
 import unicodedata
 import time
 from uuid import uuid4
@@ -10,6 +10,11 @@ from services.group_chat_store import ALLOWED_GROUPS, RETENTION_SECONDS
 
 TTL = 1800
 WINDOW = 30
+BEIJING = timezone(timedelta(hours=8))
+
+
+def message_time(value):
+    return datetime.fromtimestamp(value, BEIJING).isoformat(timespec="seconds")
 
 
 class GroupConversation:
@@ -49,7 +54,7 @@ class GroupConversation:
                 (group,str(reply_to),now-TTL)).fetchone() if reply_to else None
             if not bot and isinstance(display_name, str):
                 name = "".join(ch for ch in display_name if not unicodedata.category(ch).startswith("C")).strip()[:48]
-                if name and not re.search(r"[@＠]|\[CQ:|https?://|\d{7,}", name, re.I):
+                if name:
                     db.execute("""INSERT INTO group_member_names VALUES (?,?,?,?)
                         ON CONFLICT(group_id,speaker) DO UPDATE SET name=excluded.name,updated=excluded.updated
                         WHERE excluded.updated>=group_member_names.updated""",(group,speaker,name,now))
@@ -80,30 +85,21 @@ class GroupConversation:
         messages, _ = self.context_with_target(group, target, now)
         return messages
 
-    def context_with_target(self, group, target=None, now=None):
+    def context_with_target(self, group, target=None, now=None, *, image_ids=False):
         """Return the context and the local ID of the requested message."""
         if group not in ALLOWED_GROUPS:return [], ""
         now = time.time() if now is None else now
         with closing(self.store.connect()) as db, db:
             self._prune(db,group,now)
             if not db.execute("SELECT collect FROM group_settings WHERE group_id=?",(group,)).fetchone()[0]:return [], ""
-            rows = db.execute("SELECT seq,message_id,speaker,role,text,reply_to FROM group_conversation WHERE group_id=? AND created>=? ORDER BY created DESC,seq DESC LIMIT 200",
+            rows = db.execute("SELECT seq,message_id,speaker,role,text,reply_to,created FROM group_conversation WHERE group_id=? AND created>=? ORDER BY created DESC,seq DESC LIMIT 200",
                 (group,now-TTL)).fetchall()[::-1]
             names = dict(db.execute("SELECT speaker,name FROM group_member_names WHERE group_id=? AND updated>=?",
                                     (group,now-RETENTION_SECONDS)))
-            current = next((row for row in rows if row[1] == str(target) and row[3] == "user"), None)
-            older = []
-            if current and current[2] in names:
-                seen_text = {row[4] for row in rows if row[2] == current[2]}
-                samples = db.execute("""SELECT text FROM group_samples WHERE group_id=? AND speaker=?
-                    AND created>=? AND created<? ORDER BY seq DESC LIMIT 12""",
-                    (group,current[2],now-RETENTION_SECONDS,now-TTL)).fetchall()
-                for (sample,) in samples:
-                    if sample not in seen_text:
-                        older.append(sample[:320])
-                        seen_text.add(sample)
-                    if len(older) == 3:
-                        break
+        if target is not None:
+            current_index = next((i for i, row in enumerate(rows) if row[1] == str(target)), None)
+            if current_index is not None:
+                rows = rows[:current_index + 1]
         by_id = {row[1]:row for row in rows}
         pinned = set()
         current = by_id.get(str(target)) if target is not None else (rows[-1] if rows else None)
@@ -113,28 +109,23 @@ class GroupConversation:
             pinned.add(current[0]);current=by_id.get(current[5])
         selected = set(pinned)
         for row in reversed(rows):
-            if len(selected)>=WINDOW-len(older):break
+            if len(selected)>=WINDOW:break
             selected.add(row[0])
         rows = [row for row in rows if row[0] in selected]
         ids = {row[1]:f"m{index}" for index,row in enumerate(rows,1)}
         speakers = {}
         messages = []
-        for _,message_id,speaker,role,text,reply_to in rows:
+        for _,message_id,speaker,role,text,reply_to,created in rows:
             if role=="assistant":name="机器人"
             else:
                 if speaker not in speakers:speakers[speaker]=f"成员{len(speakers)+1}"
                 name=speakers[speaker]
-            item=dict(id=ids[message_id],speaker=name,role=role,text=text)
+            item=dict(id=ids[message_id],speaker=name,role=role,text=text,timestamp=message_time(created))
             if role == "user":
                 item["member_id"] = speaker
                 if speaker in names:
                     item["display_name"] = names[speaker]
+            if image_ids and text.startswith("[图片]") and role=="user":item["_image_mid"]=message_id
             if reply_to in ids:item["reply_to"]=ids[reply_to]
             messages.append(item)
-        if older:
-            member_id = by_id[str(target)][2]
-            history = [dict(speaker=speakers[member_id], role="user", text=sample,
-                            member_id=member_id, display_name=names[member_id], member_history=True)
-                       for sample in reversed(older)]
-            messages = history + messages
         return messages, ids.get(str(target), "") if target is not None else ""

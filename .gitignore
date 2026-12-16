@@ -13,9 +13,6 @@ venv/
 # Logs
 *.log
 
-# Runtime Data
-data/*.json
-
 # Generated Files
 assets/help.png
 
@@ -27,36 +24,18 @@ credentials.json
 credentials.*.json
 *.credentials.json
 
-
-
-data/riftbound_images/
-data/riftbound/
-
-# Agent daily usage (runtime only)
-data/agent_usage.db*
-
-# MyCard recordings, decks, index and login credentials (server runtime only)
-data/mycard_archive/
-data/mycard_offload_stage/
-
 # Downloaded references and private WeChat bridge runtime
 /hikari-bot-main/
 **/jhs-windows-poc/
 **/WMPFDebugger-main/
 
-# Group style samples and proactive chat counters (runtime only)
-data/group_chat.db*
-/data/group_memes/
+# Local previews, staging copies and generated reports
+/.chart-preview/
+/.group-chat-stage/
+/.style-summary-stage/
+/reports/
+/.idea/
+.pytest_cache/
 
-# Scoped mention route fingerprints (runtime only)
-data/mention_routes.db*
-
-# Private-chat meme counters (runtime only)
-data/private_memes.db*
-
-# Bounded daily aggregate chart cache
-/data/mycard_reports/
-
-/data/ygo_images/
-
-/data/ygo_card_aliases.json
+# Bot runtime databases, caches and private conversation state
+/data/

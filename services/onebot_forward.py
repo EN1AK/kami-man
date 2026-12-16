@@ -1,4 +1,4 @@
-from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message
+from nonebot.adapters.onebot.v11 import Bot, GroupMessageEvent, Message, PrivateMessageEvent
 
 
 def make_forward_node(user_id: int, nickname: str, message: Message):
@@ -53,3 +53,11 @@ async def send_group_forward_nodes(
             if content is None:
                 continue
             await bot.send(event, content)
+
+
+async def send_forward_nodes(bot: Bot, event, nodes: list[dict]):
+    """Send one forward record to the current QQ conversation."""
+    if isinstance(event, PrivateMessageEvent):
+        await bot.call_api("send_private_forward_msg", user_id=event.user_id, messages=nodes)
+    else:
+        await bot.call_api("send_group_forward_msg", group_id=event.group_id, messages=nodes)

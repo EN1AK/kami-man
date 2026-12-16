@@ -126,7 +126,7 @@ def test_client_validates_category_and_filtered_reply(monkeypatch,reply,category
     def handle(request):return httpx.Response(200,json=dict(reply=reply,meme_category=category))
     monkeypatch.setattr(chat.httpx,'AsyncClient',lambda **kw:real(transport=httpx.MockTransport(handle),**kw))
     result=asyncio.run(chat.generate_reply(GROUP,[dict(speaker='成员1',text='测试')],[],meme_categories=[dict(category='happy',description='开心')]))
-    assert result.meme_category==('happy' if reply=='' else None)
+    assert result.meme_category==('happy' if category=='happy' else None)
 
 
 def test_learning_status_adds_local_meme_counts(tmp_path,monkeypatch):

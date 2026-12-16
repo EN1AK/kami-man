@@ -33,13 +33,13 @@ CREATORS = {
     MINAZUKI: ("水无月菌", True),
     1955897084: ("鸣潮", True),
     3546795158276766: ("符文战场", True),
-    519200091: ("游戏王卡片游戏", True),
+    519200091: ("游戏王卡片游戏", False),
 }
 STATE = Path(__file__).resolve().parents[1] / "data" / "bilibili_subscriptions.sqlite3"
 API = "https://api.bilibili.com"
 LIVE_API = "https://api.live.bilibili.com"
 ERRORS = (httpx.HTTPError, KeyError, TypeError, ValueError)
-DYNAMIC_TYPES = {"DYNAMIC_TYPE_WORD", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_ARTICLE", "DYNAMIC_TYPE_FORWARD"}
+DYNAMIC_TYPES = {"DYNAMIC_TYPE_WORD", "DYNAMIC_TYPE_DRAW", "DYNAMIC_TYPE_ARTICLE"}
 REPLAY_TITLE = re.compile(r"直播[\s·:：/／_-]*(?:回放|录播|录像|实录|存档|记录)|录播|^[\s【〖\[（(]*回放")
 delivery_lock = asyncio.Lock()
 summary_lock = asyncio.Lock()
@@ -143,7 +143,7 @@ async def videos(client, uid, cutoff):
             if title and not REPLAY_TITLE.search(title) and re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid):
                 aid = int(row["aid"])
                 events.append((f"video:{aid}", int(row["pubdate"]), f"https://www.bilibili.com/video/{bvid}/",
-                               cover_url(row.get("pic")), ""))
+                               cover_url(row.get("pic")), title))
         if len(rows) < 30 or int(rows[-1]["pubdate"]) < cutoff:
             break
     else:
@@ -182,7 +182,7 @@ async def dynamics(client, uid, cutoff):
                     bvid = archive.get("bvid") or ""
                     video_id = bvid if re.fullmatch(r"BV[A-Za-z0-9]{10}", bvid) else f"av{aid}"
                     events.append((f"video:{aid}", published, f"https://www.bilibili.com/video/{video_id}/",
-                                   cover_url(archive.get("cover")), ""))
+                                   cover_url(archive.get("cover")), title))
                 continue
             if not CREATORS[uid][1] or row["type"] not in DYNAMIC_TYPES:
                 continue
@@ -211,7 +211,12 @@ async def livestream(client, uid, cutoff):
     started = int(room.get("live_time") or 0)
     if room_id <= 0 or started <= 0:
         raise ValueError("直播中，但接口缺少房间号或开播时间")
-    return [(f"live:{room_id}:{started}", started, f"https://live.bilibili.com/{room_id}", "", "")]
+    preview = f"{CREATORS[uid][0]}开播了"
+    title = (room.get("title") or "").strip()
+    if title:
+        preview += f"\n{title}"
+    image = cover_url(room.get("cover_from_user")) or cover_url(room.get("keyframe"))
+    return [(f"live:{room_id}:{started}", started, f"https://live.bilibili.com/{room_id}", image, preview)]
 
 
 async def collect(sources):
@@ -250,7 +255,12 @@ async def collect(sources):
                     logger.info("B站订阅读取成功 {} {} （{} 条）", CREATORS[uid][0], fetch.__name__, len(events))
                     verified_sources.add(key)
             except ERRORS as exc:
-                logger.warning("B站订阅读取失败 {} {}: {}", CREATORS[uid][0], fetch.__name__, exc)
+                status = exc.response.status_code if isinstance(exc, httpx.HTTPStatusError) else None
+                logger.warning("B站订阅读取失败 {} {}: {}", CREATORS[uid][0], fetch.__name__,
+                               f"HTTP {status}" if status else type(exc).__name__)
+                if status in {403, 412, 429}:
+                    # Wait for the next scheduled poll on upstream restrictions.
+                    continue
                 failed.append((uid, fetch))
             if len(sources) > 1:
                 await asyncio.sleep(1)
@@ -260,7 +270,7 @@ async def collect(sources):
 async def send_link(bot, event_id, url, image, preview):
     text = f"{preview}\n{url}" if preview else url
     image = cover_url(image)
-    if event_id.startswith(("video:", "dynamic:")) and image:
+    if event_id.startswith(("video:", "dynamic:", "live:")) and image:
         try:
             await bot.call_api("send_group_msg", group_id=GROUP_ID, message=[
                 {"type": "image", "data": {"file": image}},

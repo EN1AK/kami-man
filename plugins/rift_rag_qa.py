@@ -70,6 +70,10 @@ async def handle_rift_rag_qa(bot: Bot, event: MessageEvent):
     if ticket is None:
         await rift_rag_qa.finish("今天的问答额度已用完。发送 @神人 用量 可查看记录。")
     try:
+        await bot.send(event, MessageSegment.reply(event.message_id) + MessageSegment.text("已收到，正在处理裁定。"))
+    except Exception as exc:
+        logger.warning("Rift ruling acknowledgement failed ({})", type(exc).__name__)
+    try:
         settings = replace(RiftRagSettings.from_env(), base_url=base)
         result = await query_rift_rag(question, settings)
         nodes = []

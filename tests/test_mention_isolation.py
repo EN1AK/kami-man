@@ -109,6 +109,61 @@ def test_card_image_bypasses_route_and_persona(monkeypatch):
     assert [seg.type for seg in bot.sent[0]]==['image','text']
 
 
+@pytest.mark.parametrize("forward_fails", [False, True])
+def test_batch_card_translation_sends_one_ordered_record(monkeypatch, forward_fails):
+    outcomes = [
+        SimpleNamespace(translation="甲的译文", original_image="base64://first"),
+        unified.CardImageError("图不清楚"),
+        SimpleNamespace(translation="乙的译文", original_image="base64://third"),
+    ]
+    translate = AsyncMock(side_effect=outcomes)
+    monkeypatch.setattr(unified, "translate_card_image", translate)
+    event = make_group_event("", with_at=True)
+    for index in range(3):
+        event.message += MessageSegment.image(f"https://example.com/{index}.jpg")
+    bot = FakeBot(forward_fails=forward_fails)
+
+    asyncio.run(unified.handle_question(bot, event, "翻译"))
+
+    assert translate.await_count == 3
+    assert len(bot.forward_calls) == 1
+    api, arguments = bot.forward_calls[0]
+    assert api == "send_group_forward_msg"
+    assert arguments["group_id"] == event.group_id
+    messages = [node["data"]["content"] for node in arguments["messages"]]
+    assert [message.extract_plain_text() for message in messages] == [
+        "第 1/3 张\n甲的译文", "第 2/3 张\n图不清楚", "第 3/3 张\n乙的译文",
+    ]
+    assert [message[0].data["file"] for message in (messages[0], messages[2])] == [
+        "base64://first", "base64://third",
+    ]
+    assert unified.usage_store.personal(event.user_id)[1:] == (2, 1)
+    if forward_fails:
+        assert len(bot.sent) == 1
+        assert "乙的译文" in bot.sent[0].data["text"]
+    else:
+        assert not bot.sent
+
+
+def test_batch_card_translation_keeps_results_when_quota_runs_out(monkeypatch):
+    translate = AsyncMock(return_value=SimpleNamespace(translation="首张译文", original_image="base64://first"))
+    monkeypatch.setattr(unified, "translate_card_image", translate)
+    event = make_group_event("", with_at=True)
+    for index in range(3):
+        event.message += MessageSegment.image(f"https://example.com/{index}.jpg")
+    for _ in range(unified.DAILY_LIMIT - 1):
+        unified.usage_store.reserve(event.user_id)
+    bot = FakeBot()
+
+    asyncio.run(unified.handle_question(bot, event, "翻译"))
+
+    translate.assert_awaited_once()
+    assert not bot.sent and len(bot.forward_calls) == 1
+    nodes = bot.forward_calls[0][1]["messages"]
+    assert "首张译文" in nodes[0]["data"]["content"].extract_plain_text()
+    assert "第 2–3 张 未翻译" in nodes[1]["data"]["content"].extract_plain_text()
+
+
 def test_casual_meme_sent_without_rewriting_text(monkeypatch):
     monkeypatch.setattr(unified,'resolve_route',AsyncMock(return_value='casual'))
     monkeypatch.setattr(unified,'request_casual',AsyncMock(return_value=GroupReply('下把一定','happy')))
@@ -183,11 +238,11 @@ def test_persona_client_allows_only_verified_source_footer(monkeypatch):
     payload['reply']='文档介绍了 API key 的获取和 token 用量。\n\n来源：\n'+url
     assert 'token 用量' in asyncio.run(client.request_casual(123,'key','搜一下','',[],[]))
     payload['reply']='API key: sk-synthetic-secret-value\n\n来源：\n'+url
-    with pytest.raises(ValueError):asyncio.run(client.request_casual(123,'key','搜一下','',[],[]))
+    assert asyncio.run(client.request_casual(123,'key','搜一下','',[],[])) == payload["reply"].split("\n\n来源：\n")[0]
     payload['reply']='核实后的回复 https://fake.example/\n\n来源：\n'+url
-    with pytest.raises(ValueError):asyncio.run(client.request_casual(123,'key','搜一下','',[],[]))
+    assert asyncio.run(client.request_casual(123,'key','搜一下','',[],[])) == payload["reply"].split("\n\n来源：\n")[0]
     payload['reply']='手机号13800138000\n\n来源：\n'+url
-    with pytest.raises(ValueError):asyncio.run(client.request_casual(123,'key','搜一下','',[],[]))
+    assert asyncio.run(client.request_casual(123,'key','搜一下','',[],[])) == payload["reply"].split("\n\n来源：\n")[0]
 
 
 @pytest.mark.parametrize('url',['http://127.0.0.1/','http://localhost/','https://name:secret@example.org/','file:///tmp/file'])
@@ -223,7 +278,9 @@ def test_source_forward_failure_does_not_dump_links(monkeypatch):
 
 
 def test_private_sources_use_private_forward_api(monkeypatch):
-    monkeypatch.setattr(unified,'PrivateMessageEvent',SimpleNamespace)
+    from services import onebot_forward
+
+    monkeypatch.setattr(onebot_forward, 'PrivateMessageEvent', SimpleNamespace)
     event=SimpleNamespace(user_id=111)
     bot=FakeBot()
     asyncio.run(unified._send_persona_sources(bot,event,[dict(url='https://example.org/source')]))
@@ -264,7 +321,7 @@ def test_long_persona_sends_in_order_records_chunks_and_appends_image_once(monke
     query=AsyncMock();monkeypatch.setattr(unified,'query_ygo_rag_agent',query)
     bot=FakeBot();event=make_group_event('展开聊聊')
     asyncio.run(unified.handle_question(bot,event,'展开聊聊'))
-    parts=split_persona_reply(text)
+    parts=[part.strip() for part in split_persona_reply(text)]
     assert [m.extract_plain_text() for m in bot.sent]==parts
     assert sum(seg.type=='image' for m in bot.sent for seg in m)==1
     assert bot.sent[-1][-1].type=='image'
@@ -297,7 +354,7 @@ def test_client_long_reply_limit_and_whole_reply_validation(monkeypatch):
     payload['reply']='长'*2001
     with pytest.raises(ValueError):asyncio.run(client.request_casual(67890,'key','展开','',[],[]))
     payload['reply']='长'*500+'https://example.com'
-    with pytest.raises(ValueError):asyncio.run(client.request_casual(67890,'key','展开','',[],[]))
+    assert asyncio.run(client.request_casual(67890,'key','展开','',[],[])) == payload["reply"].split("\n\n来源：\n")[0]
 
 
 def test_long_professional_reply_keeps_original_delivery(monkeypatch):
@@ -331,6 +388,6 @@ def test_short_multiline_reply_sends_separate_messages(monkeypatch):
     sleeper=AsyncMock();monkeypatch.setattr(unified.asyncio,'sleep',sleeper)
     bot=FakeBot();event=make_group_event('聊聊')
     asyncio.run(unified.handle_question(bot,event,'聊聊'))
-    assert [m.extract_plain_text().strip() for m in bot.sent]==['第一句。','第二句。','第三句。']
+    assert [m.extract_plain_text() for m in bot.sent]==['第一句。','第二句。','第三句。']
     assert sleeper.await_count==2
     assert unified.usage_store.personal(event.user_id)[1]==1

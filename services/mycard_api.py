@@ -2,6 +2,7 @@ import asyncio
 import json
 import logging
 import os
+import tempfile
 from datetime import datetime
 
 import aiohttp
@@ -46,13 +47,21 @@ def read_json(path: str, default):
     try:
         with open(path, encoding="utf-8") as f:
             return json.load(f)
-    except Exception:
+    except FileNotFoundError:
         return default
 
 
 def write_json(path: str, data):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(data, f, indent=4, ensure_ascii=False)
+    temp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=os.path.dirname(path) or ".", delete=False
+    )
+    try:
+        with temp:
+            json.dump(data, temp, indent=4, ensure_ascii=False)
+        os.replace(temp.name, path)
+    finally:
+        if os.path.exists(temp.name):
+            os.unlink(temp.name)
 
 
 async def fetch_player_history(username: str, page_num: int = 999999):
@@ -78,7 +87,7 @@ async def fetch_player_history_rank(username: str, year: int, month: int):
 
 async def fetch_latest_record(username: str):
     history = await fetch_player_history(username, page_num=1)
-    return history[0] if history else None
+    return history[0] if isinstance(history, list) and history and isinstance(history[0], dict) else None
 
 
 async def is_first_win(username: str) -> bool:
