@@ -153,17 +153,14 @@ async def translate_cards(announcement):
     return translated
 
 
-def announcement_nodes(bot, announcement, cards, *, game_label="游戏王 OCG"):
-    def node(message):
-        return make_forward_node(int(bot.self_id), f"神人 · {game_label}新卡", message)
-
+def announcement_messages(announcement, cards, game_label):
     heading = Message(MessageSegment.text(f"{game_label} 新卡消息\n{announcement.title}\n{announcement.url}"))
-    nodes = [node(heading)]
+    messages = [heading]
     for index, (url, text) in enumerate(cards, 1):
         message = Message(MessageSegment.image(url))
         message += MessageSegment.text(f"第 {index} 张\n{text}")
-        nodes.append(node(message))
-    return nodes
+        messages.append(message)
+    return messages
 
 
 async def deliver_card_news(store, bot, translate, *, game_label="游戏王 OCG"):
@@ -176,10 +173,21 @@ async def deliver_card_news(store, bot, translate, *, game_label="游戏王 OCG"
                 store.finish_attempt(announcement.id)
                 continue
             store.save_translations(announcement.id, cards)
-        nodes = announcement_nodes(bot, announcement, cards, game_label=game_label)
+        messages = announcement_messages(announcement, cards, game_label)
+        # Avoid QQ light-app rendering for single-card posts.
+        if len(cards) <= 1:
+            body = messages[0]
+            if cards:
+                body += MessageSegment.text("\n")
+                body += messages[1]
+            api, payload = "send_group_msg", {"message": body}
+        else:
+            nodes = [make_forward_node(int(bot.self_id), f"神人 · {game_label}新卡", msg)
+                     for msg in messages]
+            api, payload = "send_group_forward_msg", {"messages": nodes}
         for group_id in store.groups_for(announcement.id):
             try:
-                await bot.call_api("send_group_forward_msg", group_id=group_id, messages=nodes)
+                await bot.call_api(api, group_id=group_id, **payload)
             except Exception as exc:
                 logger.warning("{} new-card delivery failed for group {} ({})",
                                game_label, group_id, type(exc).__name__)
