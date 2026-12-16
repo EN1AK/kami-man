@@ -3,7 +3,7 @@ import base64
 import json
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from io import BytesIO
 from pathlib import Path
 
@@ -14,6 +14,8 @@ from PIL import Image, ImageEnhance
 
 from services.card_translation import CardImageError, download_image_data, translate_image_data
 from services.onebot_forward import make_forward_node
+from services.ygo_rag_agent_api import YgoRagAgentSettings
+from services.ygo_rag_translation_api import YgoRagTranslationSettings, translate_with_ygo_rag
 from services.ygo_card_news_sources import Announcement, allowed_image
 
 
@@ -153,41 +155,76 @@ async def translate_cards(announcement):
     return translated
 
 
-def announcement_messages(announcement, cards, game_label):
-    heading = Message(MessageSegment.text(f"{game_label} 新卡消息\n{announcement.title}\n{announcement.url}"))
-    messages = [heading]
+def text_settings(language):
+    base = YgoRagAgentSettings.from_env().api_url.rsplit("/", 1)[0]
+    return replace(YgoRagTranslationSettings.from_env(), api_url=base + "/translate",
+                   source_lang=language, target_lang="zh-CN")
+
+
+async def translate_post(post):
+    title = post.title.strip()
+    if post.source == "rift-gallery":
+        title = title.removesuffix(" · 官方卡牌图鉴")
+        if any("\u3400" <= char <= "\u9fff" for char in title):
+            return ""
+    if not title:
+        return ""
+    language = "en" if post.source in {"rift-gallery", "x:playriftbound"} else "ja"
+    try:
+        result = await translate_with_ygo_rag(title, text_settings(language))
+        translated = result.translation or "\n".join(block.text for block in result.blocks)
+    except (httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+        logger.warning("News text translation failed for {} ({})", post.source, type(exc).__name__)
+        return ""
+    return translated.strip() if translated.strip() != title else ""
+
+
+def announcement_payload(bot, post, cards, game_label, translated):
+    label = f"{game_label} 新卡消息"
+    body = f"{label}\n"
+    if translated:
+        body += f"机器翻译\n{translated}\n\n原文\n"
+    body += f"{post.title}\n{post.url}"
+    messages = [Message(MessageSegment.text(body))]
     for index, (url, text) in enumerate(cards, 1):
         message = Message(MessageSegment.image(url))
         message += MessageSegment.text(f"第 {index} 张\n{text}")
         messages.append(message)
-    return messages
+
+    def preview(text):
+        line = " ".join(text.split())
+        return {"text": line if len(line) <= 60 else line[:59] + "…"}
+
+    return {
+        "messages": [make_forward_node(int(bot.self_id), f"神人 · {game_label}新卡", msg)
+                     for msg in messages],
+        "source": label,
+        "prompt": f"[{label}]",
+        "summary": f"查看原帖和 {len(cards)} 张卡图" if cards else "查看原帖",
+        "news": [preview(translated or post.title)] + [preview(text) for _, text in cards[:2]],
+    }
 
 
 async def deliver_card_news(store, bot, translate, *, game_label="游戏王 OCG"):
-    for announcement, cards in store.pending():
-        if cards is None:
-            try:
-                cards = await translate(announcement)
-            except Exception as exc:
-                logger.warning("{} news translation failed ({})", game_label, type(exc).__name__)
-                store.finish_attempt(announcement.id)
-                continue
-            store.save_translations(announcement.id, cards)
-        messages = announcement_messages(announcement, cards, game_label)
-        # Avoid QQ light-app rendering for single-card posts.
-        if len(cards) <= 1:
-            body = messages[0]
-            if cards:
-                body += MessageSegment.text("\n")
-                body += messages[1]
-            api, payload = "send_group_msg", {"message": body}
+    for announcement, cached in store.pending():
+        # Older pending rows contain just the list of card translations.
+        if isinstance(cached, dict):
+            cards, translated = cached["cards"], cached["post"]
         else:
-            nodes = [make_forward_node(int(bot.self_id), f"神人 · {game_label}新卡", msg)
-                     for msg in messages]
-            api, payload = "send_group_forward_msg", {"messages": nodes}
+            cards = cached
+            if cards is None:
+                try:
+                    cards = await translate(announcement)
+                except Exception as exc:
+                    logger.warning("{} news translation failed ({})", game_label, type(exc).__name__)
+                    store.finish_attempt(announcement.id)
+                    continue
+            translated = await translate_post(announcement)
+            store.save_translations(announcement.id, {"cards": cards, "post": translated})
+        payload = announcement_payload(bot, announcement, cards, game_label, translated)
         for group_id in store.groups_for(announcement.id):
             try:
-                await bot.call_api(api, group_id=group_id, **payload)
+                await bot.call_api("send_group_forward_msg", group_id=group_id, **payload)
             except Exception as exc:
                 logger.warning("{} new-card delivery failed for group {} ({})",
                                game_label, group_id, type(exc).__name__)

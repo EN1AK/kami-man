@@ -2,7 +2,6 @@
 import asyncio
 import json
 import re
-from dataclasses import replace
 from urllib.parse import urlsplit
 
 import httpx
@@ -10,10 +9,9 @@ from bs4 import BeautifulSoup
 
 from services.card_translation import CardImageError, download_image_data, translate_image_data
 from services.riftbound_api import readable_text
-from services.ygo_card_news import enlarge_small_card
+from services.ygo_card_news import enlarge_small_card, text_settings
 from services.ygo_card_news_sources import Announcement, fetch_x, get_html
-from services.ygo_rag_agent_api import YgoRagAgentSettings
-from services.ygo_rag_translation_api import YgoRagTranslationSettings, translate_with_ygo_rag
+from services.ygo_rag_translation_api import translate_with_ygo_rag
 
 BASE = "https://playriftbound.com"
 X_ACCOUNT = "playriftbound"
@@ -91,13 +89,6 @@ async def fetch_rift_x(client):
     return await fetch_x(client, X_ACCOUNT, is_reveal=lambda title: bool(REVEAL.search(title)))
 
 
-def text_settings():
-    settings = YgoRagTranslationSettings.from_env()
-    # Keep text and card-image translation on the same configured RAG service.
-    base = YgoRagAgentSettings.from_env().api_url.rsplit("/", 1)[0]
-    return replace(settings, api_url=base + "/translate", source_lang="en", target_lang="zh-CN")
-
-
 async def rift_translations(announcement):
     semaphore = asyncio.Semaphore(2)
 
@@ -109,7 +100,7 @@ async def rift_translations(announcement):
             return detail["image"], original + "\n（官方中文卡文）"
         async with semaphore:
             try:
-                result = await translate_with_ygo_rag(original, text_settings())
+                result = await translate_with_ygo_rag(original, text_settings("en"))
             except (httpx.HTTPError, ValueError):
                 return detail["image"], original + "\n（暂未取得中文翻译）"
         return detail["image"], result.translation + "\n（按官方英文卡文机器翻译）"
